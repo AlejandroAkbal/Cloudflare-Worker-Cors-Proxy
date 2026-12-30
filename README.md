@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Self-hosted CORS proxy in a single 94-line JavaScript file for Cloudflare Workers.</strong><br />
-  Proxy cross-origin <code>GET</code>, <code>HEAD</code>, and <code>OPTIONS</code> requests at the edge with built-in Cloudflare caching and optional forced file downloads, with zero npm dependencies.
+  Accept cross-origin <code>GET</code>, <code>HEAD</code>, and <code>OPTIONS</code> requests at the edge with built-in Cloudflare caching and optional forced file downloads, with zero npm dependencies.
 </p>
 
 <p align="center">
@@ -81,7 +81,7 @@ https://cors-proxy.example.workers.dev/?q=https://example.com/image.png&download
 ### Verify with curl
 
 ```bash
-curl -I "https://cors-proxy.example.workers.dev/?q=https://example.com/image.png"
+curl -sS -D - -o /dev/null "https://cors-proxy.example.workers.dev/?q=https://example.com/image.png"
 ```
 
 ### Request and response reference
@@ -90,11 +90,11 @@ Every behavior below comes directly from [`worker.js`](worker.js):
 
 | Behavior | Detail |
 | :--- | :--- |
-| Supported methods | `GET`, `HEAD`, and `OPTIONS`. All other methods (including `POST`, `PUT`, `PATCH`, and `DELETE`) return `405`. |
+| Supported methods | Accepts `GET`, `HEAD`, and `OPTIONS`. All other methods (including `POST`, `PUT`, `PATCH`, and `DELETE`) return `405`. |
 | `q` query parameter | Required target URL. Requests without `q` return `422` with status text `You have to append a query: "?q=URL"`. |
 | `download` query parameter | Optional flag. When present (`&download` or `&download=1`), the Worker sets `Content-Disposition: attachment`. |
 | Edge caching | Upstream fetches pass `cf: { cacheEverything: true }` to cache responses at Cloudflare edge locations. |
-| Outgoing headers | Sets `Host` to `urlFromQuery.origin` and `Referer` to `urlFromQuery.toString()`. |
+| Outgoing request | Creates `new Request(urlFromQuery.toString(), { ...request, cf: { cacheEverything: true } })`, then sets `Host` to `urlFromQuery.origin` and `Referer` to `urlFromQuery.toString()`. Because spreading a `Request` yields an empty object, upstream fetches use `GET` and do not forward incoming client headers. |
 | Response CORS headers | Sets `Access-Control-Allow-Origin: *` and `Vary: Origin` on proxied responses. |
 | `OPTIONS` preflight | When `Origin`, `Access-Control-Request-Method`, and `Access-Control-Request-Headers` are present, returns `Access-Control-Allow-Origin: *`, `Access-Control-Allow-Methods: GET, HEAD, OPTIONS`, and `Access-Control-Max-Age: 86400`. Otherwise returns `Allow: GET, HEAD, OPTIONS`. |
 
@@ -104,7 +104,7 @@ Every behavior below comes directly from [`worker.js`](worker.js):
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Cloudflare Worker CORS Proxy** | Self-hosted on Cloudflare Workers | 100,000 requests/day on Cloudflare Free plan | Built in (`cacheEverything: true`) | Edit `worker.js` directly | MIT |
 | **cors-anywhere** (`Rob--W/cors-anywhere`) | Self-hosted Node.js server (public demo requires manual opt-in) | Self-hosting cost | None by default | Origin whitelist and blacklist | MIT |
-| **corsproxy.io** | Managed SaaS | 10,000 requests/month free for dev; paid plans from $5/month | Paid tiers | Domain allowlist on paid plans | Proprietary |
+| **corsproxy.io** | Managed SaaS | 10,000 requests/month free for dev; paid plans from $5/month | Production tier ($29/month) | Domain allowlist on paid plans | Proprietary |
 | **allOrigins** (`gnuns/allOrigins`) | Shared public proxy or self-hosted Node.js | Community-funded public instance (shared rate and congestion) | Basic cache | Self-hosted only | MIT |
 | **cloudflare-cors-anywhere** (`Zibri/cloudflare-cors-anywhere`) | Self-hosted on Cloudflare Workers | 100,000 requests/day on Cloudflare Free plan | Not enabled by default | Regex whitelist and blacklist | MIT |
 
@@ -118,9 +118,15 @@ This Worker runs on the [Cloudflare Workers Free plan](https://developers.cloudf
 
 ## Security
 
-Out of the box, [`worker.js`](worker.js) sets `Access-Control-Allow-Origin: *` and proxies any URL supplied in `?q=`. Leaving an open CORS proxy on a public `*.workers.dev` subdomain lets third parties burn your daily Cloudflare quota or send requests to arbitrary hosts through your account.
+Out of the box, [`worker.js`](worker.js) sets `Access-Control-Allow-Origin: *` and proxies any URL supplied in `?q=`. Leaving an open proxy on a public `*.workers.dev` subdomain lets third parties fetch arbitrary upstream hosts through your account and consume your daily Cloudflare quota.
 
-Before using this Worker in production, restrict both the calling browser `Origin` and the allowed upstream hostnames at the top of `handleRequest` and `handleOptions`:
+Before using this Worker in production, add three layers of protection:
+
+1. **Restrict allowed upstream hosts and disable automatic redirect following.** Stock `worker.js` uses the default `redirect: "follow"`, so an allowlisted host with an open redirect could redirect the Worker to an unapproved host. Pass `redirect: "manual"` and validate or reject any `Location` redirect target.
+2. **Restrict browser CORS origins.** Echo only trusted `Origin` values instead of `*` while keeping `Vary: Origin`. Note that checking `Origin` restricts browser CORS access only. It is not client authentication and does not stop quota burn on its own, because non-browser clients can forge an `Origin` header and third-party pages can still invoke the Worker via `<img>` or `no-cors` requests (Cloudflare counts invocations before your Worker returns `403`).
+3. **Add edge rate limiting or caller authentication for private deployments.** Use Cloudflare WAF rules, Cloudflare Rate Limiting, or a token/header check (or Cloudflare Access) if you must prevent third-party quota use.
+
+Example helpers to restrict browser origins, upstream hosts, and redirects in `worker.js`:
 
 ```js
 const ALLOWED_ORIGINS = new Set([
@@ -152,10 +158,11 @@ function parseAllowedTarget(rawUrl) {
 }
 ```
 
-Then enforce both checks before calling `fetch(request)`:
+Apply them inside `handleRequest` and `handleOptions`:
 
-1. Reject requests whose `Origin` is not in `ALLOWED_ORIGINS` with `403`, and set `Access-Control-Allow-Origin` to the matched origin instead of `*` while keeping `Vary: Origin`.
+1. Check `getAllowedOrigin(request)` and return `403` when the `Origin` is not allowed. On allowed responses, set `Access-Control-Allow-Origin` to the matched origin and keep `Vary: Origin`.
 2. Return `400` or `403` when `parseAllowedTarget(urlStringFromQuery)` returns `null`.
+3. Pass `redirect: 'manual'` when constructing the upstream `Request` so the Worker does not follow redirects to hosts outside `ALLOWED_HOSTS`. If you choose to follow redirects, validate every `Location` header with `parseAllowedTarget` first.
 
 ## Comparison with the original Cloudflare template
 
@@ -166,10 +173,11 @@ This repository started from the [Cloudflare Workers CORS header proxy template]
 
 ## Known limits
 
-- **Read-only methods by default.** `worker.js` handles `GET`, `HEAD`, and `OPTIONS` only. `POST`, `PUT`, `PATCH`, and `DELETE` return `405`.
-- **Custom request headers in preflight.** `handleOptions` returns `Access-Control-Allow-Methods` and `Access-Control-Max-Age` but does not set `Access-Control-Allow-Headers`. Add `Access-Control-Allow-Headers` (for example, echoing `request.headers.get('Access-Control-Request-Headers')` after validating it) if your client sends custom headers such as `Authorization` or `Content-Type`.
-- **Invalid `?q=` URLs.** Stock `worker.js` calls `new URL(urlStringFromQuery)` without a `try`/`catch`, so malformed URL strings cause an unhandled exception until you add validation like `parseAllowedTarget` above.
-- **Open access by default.** Add the origin and host allowlists in the [Security](#security) section before exposing a production Worker URL.
+- **Read-only methods by default.** `worker.js` accepts `GET`, `HEAD`, and `OPTIONS` only. `POST`, `PUT`, `PATCH`, and `DELETE` return `405`.
+- **Upstream method and headers are not forwarded.** `worker.js` constructs the upstream request with `{ ...request }`, which yields an empty object for a `Request` instance. Incoming `HEAD` requests fetch upstream with `GET`, and incoming client headers (such as `Authorization` or `Content-Type`) are not forwarded unless you explicitly copy `method: request.method` and an allowlist of headers into the upstream `Request`.
+- **Custom request headers in preflight.** `handleOptions` returns `Access-Control-Allow-Methods` and `Access-Control-Max-Age` without `Access-Control-Allow-Headers`. Supporting custom request headers requires adding `Access-Control-Allow-Headers` in `handleOptions` and explicitly forwarding the allowed headers in `handleRequest`.
+- **Invalid `?q=` URLs.** Stock `worker.js` calls `new URL(urlStringFromQuery)` without a `try`/`catch`, so malformed URL strings return a `500` Worker error until you add validation such as `parseAllowedTarget` above.
+- **Open access by default.** Add the host allowlist, `redirect: 'manual'`, origin check, and edge rate limiting or auth from the [Security](#security) section before exposing a production Worker URL.
 
 ## License
 
